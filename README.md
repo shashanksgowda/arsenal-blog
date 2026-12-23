@@ -1,10 +1,11 @@
 # arsenal-blog
 
-Content for the blog on the Arsenal site (the `dashboard-mfe` micro-frontend).
-The site fetches these files at runtime from
+Storage-only content repository for the blog on the Arsenal site (the `dashboard-mfe`
+micro-frontend). This repository is never deployed — the Arsenal app fetches JSON
+and `.jpg`/`.png` assets directly at runtime from
 `https://raw.githubusercontent.com/shashanksgowda/arsenal-blog/main/posts/`,
-so a push to `main` shows up on the site within a few minutes, with no redeploy.
-This repo must stay public for that to work.
+so a `git push` to `main` makes new posts and diagrams available within a few minutes.
+This repo must stay public for raw GitHub fetches to work.
 
 ## Layout
 
@@ -14,7 +15,7 @@ posts/
   <slug>/
     post.json                title, dates, intro paragraphs and sections
     glossary.json            terms for a glossary section (optional)
-    *.jpg / *.png / *.svg    diagrams or images referenced by relative filename in post.json
+    *.jpg / *.png / *.webp   diagrams or images fetched directly from raw.githubusercontent.com
 scripts/validate.js          checks JSON and local image assets before you push
 ```
 
