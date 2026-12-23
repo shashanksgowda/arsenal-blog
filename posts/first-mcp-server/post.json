@@ -1,0 +1,320 @@
+{
+  "slug": "first-mcp-server",
+  "title": "Build your first MCP server (and connect it to Qwen or Gemma)",
+  "summary": "What the Model Context Protocol actually does, how to build a working Weather MCP server from scratch, and the extra loop you need when connecting a small local model like Qwen or Gemma instead of Claude, OpenAI, or Gemini.",
+  "author": "Shashank Gowda",
+  "published": "2026-12-23",
+  "updated": "2026-12-23",
+  "tags": ["AI", "MCP", "Tutorial"],
+  "intro": [
+    "Every useful AI assistant eventually hits the same wall: a language model is frozen at the moment its training ended. Ask it to explain recursion and it shines; ask it whether you need an umbrella in Bengaluru right now, or ask it to query an internal database, and it can only guess unless something hands it live data.",
+    "Before the Model Context Protocol (MCP), every AI app invented its own plugin format. Wiring the same weather service, Postgres database, or GitHub repo into three different AI tools meant writing three separate integrations. MCP replaces that tangle with one open protocol — a standard plug between any AI application and any external tool or data source. In this guide we will break down how MCP works, build a real Weather MCP server you can run in three minutes, see why Claude, OpenAI, and Gemini can use it out of the box, and walk through the exact bridge you need when connecting a small local model like Qwen or Gemma."
+  ],
+  "sections": [
+    {
+      "type": "text",
+      "title": "What an MCP server actually is",
+      "paragraphs": [
+        "Think of MCP as USB-C for AI tools. A language model by itself only reads tokens and predicts the next tokens — it cannot open network sockets, read files, or hold API keys safely. MCP separates thinking from doing by splitting an AI system into three clear roles: the Host, the Client, and the Server.",
+        "An MCP server is simply a lightweight program (often a 60-line Node.js or Python script) that wraps an external capability — a weather API, a local SQLite database, a Slack workspace — and exposes it over JSON-RPC 2.0 messages."
+      ]
+    },
+    {
+      "type": "list",
+      "ordered": false,
+      "items": [
+        {
+          "lead": "MCP Host:",
+          "text": "The user-facing application that owns the conversation with the model — for example Claude Desktop, an IDE agent, or your own Node.js/Python script."
+        },
+        {
+          "lead": "MCP Client:",
+          "text": "A protocol connector living inside the Host. Each client keeps a 1:1 connection with one MCP server, asks what capabilities it offers (`tools/list`), and forwards tool invocations (`tools/call`)."
+        },
+        {
+          "lead": "MCP Server:",
+          "text": "Your standalone process that advertises capabilities — `Tools` (functions the model can ask to run), `Resources` (read-only data like files or schemas), and `Prompts` (reusable templates) — and executes them when called."
+        }
+      ]
+    },
+    {
+      "type": "image",
+      "src": "mcp-weather-architecture.jpg",
+      "alt": "Block diagram showing an MCP Host containing an LLM and MCP Client communicating over JSON-RPC 2.0 with a Weather MCP Server, which in turn fetches geocoding and forecast data from the Open-Meteo HTTPS API.",
+      "caption": "End-to-end flow: the LLM decides a tool is needed, the MCP Client calls your Weather MCP Server over JSON-RPC 2.0, and only the server talks to the external weather API."
+    },
+    {
+      "type": "text",
+      "paragraphs": [
+        "Notice how clean the boundary is in the diagram above. MCP supports two standard transports: `stdio` (the Host spawns your server as a local child process and talks over `stdin` and `stdout`) and `Streamable HTTP` (for remote servers shared over a network). For local developer tools, `stdio` is the fastest way to start because there are no ports, CORS rules, or auth headers to configure."
+      ]
+    },
+    {
+      "type": "text",
+      "title": "Step-by-step: Build a Weather MCP server",
+      "paragraphs": [
+        "Let's build a real Weather MCP server in Node.js using the official `@modelcontextprotocol/sdk` package and the free Open-Meteo API (which requires no API key, so you can run this immediately on your laptop).",
+        "Create a fresh folder, initialize an ES module project, and install the MCP SDK alongside `zod` (which MCP uses to validate tool arguments and generate JSON Schemas automatically):"
+      ]
+    },
+    {
+      "type": "code",
+      "filename": "terminal",
+      "language": "bash",
+      "code": [
+        "mkdir weather-mcp && cd weather-mcp",
+        "npm init -y",
+        "npm pkg set type=\"module\"",
+        "npm install @modelcontextprotocol/sdk zod"
+      ]
+    },
+    {
+      "type": "text",
+      "paragraphs": [
+        "Now create `weather-server.js`. We will register one tool named `get_weather` that accepts a city name, resolves its latitude and longitude through Open-Meteo's geocoding endpoint, and fetches live temperature, apparent temperature, humidity, and wind speed:"
+      ]
+    },
+    {
+      "type": "code",
+      "filename": "weather-server.js",
+      "language": "javascript",
+      "code": [
+        "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';",
+        "import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';",
+        "import { z } from 'zod';",
+        "",
+        "const server = new McpServer({",
+        "  name: 'weather-mcp-server',",
+        "  version: '1.0.0',",
+        "});",
+        "",
+        "server.tool(",
+        "  'get_weather',",
+        "  'Get the current live weather for a city name (for example Bengaluru, Tokyo, or London).',",
+        "  {",
+        "    city: z.string().min(1).describe('City name to look up, e.g. Bengaluru'),",
+        "  },",
+        "  async ({ city }) => {",
+        "    // 1. Geocode the city name into coordinates",
+        "    const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`;",
+        "    const geoRes = await fetch(geoUrl);",
+        "    const geoData = await geoRes.json();",
+        "    const place = geoData.results?.[0];",
+        "",
+        "    if (!place) {",
+        "      return {",
+        "        content: [{ type: 'text', text: `Could not find coordinates for \"${city}\".` }],",
+        "        isError: true,",
+        "      };",
+        "    }",
+        "",
+        "    // 2. Fetch current weather conditions for those coordinates",
+        "    const weatherUrl =",
+        "      `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +",
+        "      '&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code';",
+        "    const weatherRes = await fetch(weatherUrl);",
+        "    const weatherData = await weatherRes.json();",
+        "    const cur = weatherData.current;",
+        "",
+        "    const summary = [",
+        "      `Location: ${place.name}, ${place.country}`,",
+        "      `Temperature: ${cur.temperature_2m}°C (feels like ${cur.apparent_temperature}°C)`,",
+        "      `Humidity: ${cur.relative_humidity_2m}%`,",
+        "      `Wind: ${cur.wind_speed_10m} km/h`,",
+        "      `WMO Weather Code: ${cur.weather_code}`,",
+        "    ].join('\\n');",
+        "",
+        "    return {",
+        "      content: [{ type: 'text', text: summary }],",
+        "    };",
+        "  }",
+        ");",
+        "",
+        "// Connect over stdin/stdout",
+        "const transport = new StdioServerTransport();",
+        "await server.connect(transport);",
+        "console.error('Weather MCP server running on stdio');"
+      ]
+    },
+    {
+      "type": "callout",
+      "label": "One classic stdio trap",
+      "text": "Never call `console.log()` inside a `stdio` MCP server. Because the client reads `stdout` as a stream of JSON-RPC frames, a single stray `console.log('debugging...')` corrupts the protocol stream. Always write debug logs to `console.error()`, which goes to `stderr`."
+    },
+    {
+      "type": "text",
+      "paragraphs": [
+        "Before connecting any AI model at all, you can test your server interactively in a browser using the official MCP Inspector. Run this command in your project folder, click Connect, list tools, and call `get_weather` with `{\"city\": \"Bengaluru\"}`:"
+      ]
+    },
+    {
+      "type": "code",
+      "filename": "terminal",
+      "language": "bash",
+      "code": "npx @modelcontextprotocol/inspector node weather-server.js"
+    },
+    {
+      "type": "text",
+      "title": "Claude, OpenAI, and Gemini already include the MCP Host",
+      "paragraphs": [
+        "If you are using one of the major frontier ecosystems, your work is essentially finished right here. Platforms like Claude (Claude Desktop, Claude Code, and Anthropic's MCP connector), OpenAI (the OpenAI Agents SDK, Responses API MCP tools, and ChatGPT developer mode), and Google Gemini (Gemini CLI and the Google GenAI SDK's MCP client integration) already have built-in MCP Host and tool-calling capabilities.",
+        "Behind the scenes, these platforms automatically spawn or connect to your server, call `tools/list`, translate the schemas into their model's native tool format, detect when the model wants to run `get_weather`, execute `tools/call`, and feed the result back into the conversation loop. In Claude Desktop or Gemini CLI, connecting your server is literally a ten-line JSON entry:"
+      ]
+    },
+    {
+      "type": "code",
+      "filename": "claude_desktop_config.json / settings.json",
+      "language": "json",
+      "code": [
+        "{",
+        "  \"mcpServers\": {",
+        "    \"weather\": {",
+        "      \"command\": \"node\",",
+        "      \"args\": [\"C:/path/to/weather-mcp/weather-server.js\"]",
+        "    }",
+        "  }",
+        "}"
+      ]
+    },
+    {
+      "type": "text",
+      "title": "What if you want to connect a small model like Qwen or Gemma?",
+      "paragraphs": [
+        "Now suppose you want to run everything locally, offline, or at zero API cost using a small open-weights model such as `Qwen 2.5` / `Qwen 3` (3B–14B) or `Gemma 3` (4B–12B) through Ollama, vLLM, or `llama.cpp`. Developers often ask: \"Where do I paste my `mcpServers` config in Qwen or Gemma?\"",
+        "The key realization is that a small model checkpoint — and an inference server like Ollama or vLLM — is only the engine on the far right, not the full car. It takes messages in and predicts tokens out. It does not spawn child processes, maintain `stdio` pipes, or run an agent loop on its own. Your `weather-server.js` stays 100% unchanged, and you write a thin ~50-line Agent Bridge that acts as the Host and MCP Client."
+      ]
+    },
+    {
+      "type": "image",
+      "src": "frontier-vs-small-model-mcp.jpg",
+      "alt": "Two-lane comparison block diagram contrasting frontier platforms (Claude, OpenAI, Gemini) that bundle a built-in Host and MCP Client with small local models (Qwen and Gemma on Ollama or vLLM) where a ~50-line custom Agent Bridge connects the MCP Server to the model runtime.",
+      "caption": "Why small models need an extra bridge: frontier apps bundle the Host + MCP Client loop for you, whereas with local Qwen or Gemma runtimes your application drives the 4-step MCP loop."
+    },
+    {
+      "type": "list",
+      "title": "The 5 steps required to wire Qwen or Gemma to an MCP server",
+      "ordered": true,
+      "items": [
+        {
+          "lead": "1. Run a tool-capable local checkpoint:",
+          "text": "Start a local inference runtime such as Ollama (`ollama pull qwen2.5:7b` or `ollama pull gemma3:4b`). Note an important difference between model families: `Qwen 2.5` and `Qwen 3` ship native tool-calling chat templates out of the box, whereas some smaller `Gemma` builds lack a native `tools` template in Ollama and need a JSON-mode system prompt fallback."
+        },
+        {
+          "lead": "2. Start an MCP Client in your host script:",
+          "text": "Use `Client` and `StdioClientTransport` from `@modelcontextprotocol/sdk/client` to launch `weather-server.js` and call `await mcpClient.listTools()`."
+        },
+        {
+          "lead": "3. Translate MCP tool schemas for the model:",
+          "text": "Map each MCP tool's `{ name, description, inputSchema }` into the OpenAI/Ollama `{ type: 'function', function: { name, description, parameters } }` format (or embed a compact JSON catalog into the system prompt if your Gemma tag rejects the `tools` parameter)."
+        },
+        {
+          "lead": "4. Run the tool-execution loop:",
+          "text": "Send the user's prompt to Qwen or Gemma. When the response contains `tool_calls` (or a JSON tool request), parse the arguments, invoke `await mcpClient.callTool({ name, arguments })`, append the returned weather text as a `tool` message, and call the model once more so it turns raw numbers into a natural answer."
+        },
+        {
+          "lead": "5. Add small-model guardrails:",
+          "text": "A 70B+ frontier model can juggle 40 tools at once; a 4B–7B model cannot. Keep exposed tools to 3–5 focused functions, write crisp one-sentence descriptions, use low temperature (`0.1`) during tool selection, validate parsed JSON before calling MCP, and cap the loop at 3–4 turns so malformed output never causes an infinite loop."
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "subtitle": "Complete local bridge for Qwen and Gemma (Ollama + MCP SDK)",
+      "paragraphs": [
+        "Save the script below as `ask-local-model.js` in the same `weather-mcp` folder. It connects to your unchanged `weather-server.js`, discovers its tools dynamically over MCP, supports native tool-calling (`qwen2.5:7b`) automatically, and falls back to structured JSON prompting if you point `MODEL` at a Gemma checkpoint whose Ollama template does not support native `tools`:"
+      ]
+    },
+    {
+      "type": "code",
+      "filename": "ask-local-model.js",
+      "language": "javascript",
+      "code": [
+        "import { Client } from '@modelcontextprotocol/sdk/client/index.js';",
+        "import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';",
+        "",
+        "const OLLAMA_URL = 'http://localhost:11434/api/chat';",
+        "const MODEL = process.env.MODEL || 'qwen2.5:7b'; // or 'gemma3:4b'",
+        "const QUESTION = process.argv[2] || 'What is the weather in Bengaluru right now, and is it windy?';",
+        "",
+        "// 1. Launch Weather MCP Server and connect an MCP Client",
+        "const transport = new StdioClientTransport({ command: 'node', args: ['weather-server.js'] });",
+        "const mcpClient = new Client({ name: 'local-small-model-host', version: '1.0.0' });",
+        "await mcpClient.connect(transport);",
+        "",
+        "try {",
+        "  // 2. Discover tools from MCP and map to Ollama/OpenAI function format",
+        "  const { tools: mcpTools } = await mcpClient.listTools();",
+        "  const ollamaTools = mcpTools.map((t) => ({",
+        "    type: 'function',",
+        "    function: { name: t.name, description: t.description, parameters: t.inputSchema },",
+        "  }));",
+        "",
+        "  async function chatWithOllama(messages, useNativeTools = true) {",
+        "    const body = { model: MODEL, messages, stream: false, options: { temperature: 0.1 } };",
+        "    if (useNativeTools) body.tools = ollamaTools;",
+        "    else body.format = 'json';",
+        "    const res = await fetch(OLLAMA_URL, {",
+        "      method: 'POST',",
+        "      headers: { 'Content-Type': 'application/json' },",
+        "      body: JSON.stringify(body),",
+        "    });",
+        "    return { ok: res.ok, data: await res.json() };",
+        "  }",
+        "",
+        "  // 3. Ask the local model (with automatic JSON-prompt fallback for Gemma builds without native tools)",
+        "  const messages = [{ role: 'user', content: QUESTION }];",
+        "  let { ok, data } = await chatWithOllama(messages, true);",
+        "  let calls = data.message?.tool_calls || [];",
+        "",
+        "  if (!ok && /does not support tools/i.test(data.error || '')) {",
+        "    const catalog = JSON.stringify(mcpTools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));",
+        "    const fallbackMsgs = [",
+        "      {",
+        "        role: 'system',",
+        "        content: `You have access to these tools: ${catalog}. Reply ONLY with JSON: {\"tool\": \"<name>\", \"arguments\": {...}} or {\"answer\": \"...\"}.`,",
+        "      },",
+        "      ...messages,",
+        "    ];",
+        "    const fb = await chatWithOllama(fallbackMsgs, false);",
+        "    const parsed = JSON.parse(fb.data.message?.content || '{}');",
+        "    if (parsed.tool) {",
+        "      calls = [{ function: { name: parsed.tool, arguments: parsed.arguments || {} } }];",
+        "    }",
+        "  }",
+        "",
+        "  // 4. Execute any requested MCP tool calls and feed results back (capped to 3 turns)",
+        "  for (let turn = 0; turn < 3 && calls.length > 0; turn++) {",
+        "    if (data.message) messages.push(data.message);",
+        "    for (const call of calls) {",
+        "      const { name, arguments: rawArgs } = call.function;",
+        "      const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;",
+        "      console.log(`-> Calling MCP tool: ${name}`, args);",
+        "",
+        "      const result = await mcpClient.callTool({ name, arguments: args });",
+        "      const text = (result.content || []).map((c) => c.text).join('\\n');",
+        "      messages.push({ role: 'tool', content: text });",
+        "    }",
+        "    const next = await fetch(OLLAMA_URL, {",
+        "      method: 'POST',",
+        "      headers: { 'Content-Type': 'application/json' },",
+        "      body: JSON.stringify({ model: MODEL, messages, stream: false }),",
+        "    }).then((r) => r.json());",
+        "    data = next;",
+        "    calls = data.message?.tool_calls || [];",
+        "  }",
+        "",
+        "  console.log('\\nAnswer:\\n' + (data.message?.content || ''));",
+        "} finally {",
+        "  await mcpClient.close();",
+        "}"
+      ]
+    },
+    {
+      "type": "text",
+      "paragraphs": [
+        "Run `ollama pull qwen2.5:7b` (or `MODEL=gemma3:4b`) and execute `node ask-local-model.js`. You will see the small local model inspect your MCP schema, invoke `get_weather` on `weather-server.js` over `stdio`, receive the live Open-Meteo reading, and reply with an accurate forecast — all without changing a single line of the MCP server you built earlier.",
+        "That portability is the real payoff of MCP: build a clean tool server once, use it immediately inside Claude, ChatGPT, or Gemini today, and plug the exact same server into lightweight open models like Qwen or Gemma whenever you want full local control."
+      ]
+    }
+  ]
+}

@@ -1,5 +1,13 @@
 [
   {
+    "slug": "first-mcp-server",
+    "title": "Build your first MCP server (and connect it to Qwen or Gemma)",
+    "summary": "What the Model Context Protocol actually does, how to build a working Weather MCP server from scratch, and the extra loop you need when connecting a small local model like Qwen or Gemma instead of Claude, OpenAI, or Gemini.",
+    "published": "2026-12-23",
+    "tags": ["AI", "MCP", "Tutorial"],
+    "art": "circles"
+  },
+  {
     "slug": "ai-literacy",
     "title": "AI literacy: a plain-language glossary",
     "summary": "The words everyone is suddenly using about AI, from inference to agentic AI, explained without the jargon.",
